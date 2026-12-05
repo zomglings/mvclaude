@@ -32,18 +32,47 @@ This uses Claude's local file format, not an official account-transfer API.
 Loading and saving through Claude has not yet been verified for this script.
 File behavior is covered by tests using temporary folders.
 
-## Choose the folders
+## Commands
 
-Inspect the account and organization folders:
-
-```sh
-ls "$HOME/Library/Application Support/Claude/claude-code-sessions"
+```text
+python3 mvclaude.py accounts [--json] [--data-dir DIR] [--cli-config FILE]
+python3 mvclaude.py move SOURCE DESTINATION [--projects DIR]
+                   [--replace-session ID ...] [--apply --backup DIR]
+python3 mvclaude.py restore BACKUP
 ```
 
-Use the innermost folders containing `local_*.json`, not their account parents.
-Confirm which account each folder belongs to before applying a move. Folder names
-are IDs, not email addresses. The script does not infer ownership from them.
-The source and destination folders must already exist.
+`accounts` lists saved accounts and local Desktop session folders. `move` previews
+by default; `--apply` performs the move. `restore` reverses a saved move.
+Use `--help` after any command for its options.
+
+## List accounts and choose folders
+
+```sh
+python3 mvclaude.py accounts
+python3 mvclaude.py accounts --json
+```
+
+The list includes account IDs, organization IDs, folder paths, session counts,
+and archived counts. Empty organization folders are included. Counts are local
+Desktop Code records, not cloud chats or a count of all CLI conversations.
+
+Emails come only from `oauthAccount` in the CLI configuration, normally
+`~/.claude.json`. Accounts without an email in that file are marked unknown.
+The output also marks the CLI's saved account and Desktop's last-used account;
+these saved values do not prove an account is currently signed in. Accounts
+known only through those settings are included even without session folders.
+No credentials are printed, and listing does not change files.
+
+For a different Desktop data folder or CLI configuration file:
+
+```sh
+python3 mvclaude.py accounts --data-dir /path/to/Claude \
+  --cli-config /path/to/.claude.json
+```
+
+Use the printed innermost organization folders as the source and destination.
+Confirm ownership in Claude when the email is unknown. Both folders must already
+exist. Listing does not automatically resolve email addresses in move commands.
 
 Set these variables using your actual IDs:
 
@@ -143,7 +172,7 @@ uv run mypy mvclaude.py tests
 uv run python -m unittest discover -s tests -v
 ```
 
-The tests cover preview, moves, archived sessions, conflicting and identical
+The tests cover account listing without exposing credentials, preview, moves, archived sessions, conflicting and identical
 records, pending input, changed files, missing conversations, symlinks, running
 Claude processes, interrupted moves, and restoration. They do not use live
 Claude data.

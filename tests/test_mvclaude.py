@@ -197,5 +197,83 @@ class SessionMoveTests(unittest.TestCase):
         self.assertEqual((mv.scan(self.source), mv.scan(self.destination)), self.before)
 
 
+class AccountListingTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(subprocess.check_output(["mktemp", "-d"], text=True).strip()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.desktop = self.root / "Desktop"
+        self.cli = self.root / "cli.json"
+        self.store = self.desktop / "claude-code-sessions"
+        self.org = self.store / "account-one/org-one"
+        self.org.mkdir(parents=True)
+        (self.store / "account-two/empty-org").mkdir(parents=True)
+        (self.org / "local_one.json").write_text(
+            json.dumps({"sessionId": "local_one", "isArchived": True})
+        )
+        self.cli.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "accountUuid": "account-one",
+                        "emailAddress": "one@example.com",
+                    },
+                    "secret": "DO-NOT-PRINT",
+                }
+            )
+        )
+        (self.desktop / "config.json").write_text(
+            json.dumps({"lastKnownAccountUuid": "account-two", "token": "DO-NOT-PRINT"})
+        )
+
+    def test_known_unknown_and_empty_accounts(self):
+        before = {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        rows = mv.accounts(self.desktop, self.cli)
+        one, two = rows
+        self.assertEqual(one["email"], "one@example.com")
+        self.assertTrue(one["cli_saved_account"])
+        self.assertFalse(one["desktop_last_used"])
+        self.assertEqual(one["organizations"][0]["sessions"], 1)
+        self.assertEqual(one["organizations"][0]["archived"], 1)
+        self.assertIsNone(two["email"])
+        self.assertTrue(two["desktop_last_used"])
+        self.assertEqual(two["organizations"][0]["sessions"], 0)
+        self.assertEqual(
+            before, {str(p): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        )
+
+    def test_missing_optional_configuration_and_store(self):
+        self.assertEqual(mv.accounts(self.root / "absent", self.root / "absent.json"), [])
+
+    def test_saved_accounts_without_session_folders(self):
+        shutil.rmtree(self.store)
+        rows = mv.accounts(self.desktop, self.cli)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row["organizations"] == [] for row in rows))
+
+    def test_invalid_existing_configuration_fails(self):
+        self.cli.write_text("broken json")
+        with self.assertRaises(json.JSONDecodeError):
+            mv.accounts(self.desktop, self.cli)
+
+    def test_cli_json_excludes_credentials(self):
+        result = subprocess.run(
+            [
+                "python3",
+                str(Path(mv.__file__)),
+                "accounts",
+                "--json",
+                "--data-dir",
+                str(self.desktop),
+                "--cli-config",
+                str(self.cli),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertNotIn("DO-NOT-PRINT", result.stdout)
+        self.assertEqual(json.loads(result.stdout), mv.accounts(self.desktop, self.cli))
+
+
 if __name__ == "__main__":
     unittest.main()
