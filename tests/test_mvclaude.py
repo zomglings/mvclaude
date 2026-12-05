@@ -331,5 +331,139 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()), [])
 
 
+class AccountSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(subprocess.check_output(["mktemp", "-d"], text=True).strip()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.data = self.root / "desktop"
+        self.store = self.data / "claude-code-sessions"
+        self.source = self.store / "account-one/org-one"
+        self.destination = self.store / "account-two/org-two"
+        self.source.mkdir(parents=True)
+        self.destination.mkdir(parents=True)
+        self.cli = self.root / "cli.json"
+        self.cli.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "accountUuid": "account-one",
+                        "organizationUuid": "org-one",
+                        "emailAddress": "one@example.com",
+                    }
+                }
+            )
+        )
+        self.alias_file = self.root / "aliases.json"
+        self.aliases = {
+            "two@example.com": {"account_id": "account-two", "organization_id": "org-two"}
+        }
+        self.alias_file.write_text(json.dumps(self.aliases))
+        (self.source / "local_one.json").write_text(json.dumps({"sessionId": "local_one"}))
+
+    def resolve(self, value):
+        return mv.resolve_account(value, self.data, self.cli, self.aliases)
+
+    def test_email_alias_id_and_path_resolve_to_expected_folders(self):
+        for value in ["ONE@example.com", "account-one", str(self.source)]:
+            self.assertEqual(self.resolve(value), self.source)
+        self.assertEqual(self.resolve("TWO@example.com"), self.destination)
+
+    def test_multiple_organizations_require_explicit_choice(self):
+        extra = self.store / "account-two/another-org"
+        extra.mkdir()
+        with self.assertRaisesRegex(ValueError, "Ambiguous") as error:
+            self.resolve("account-two")
+        self.assertIn(str(extra), str(error.exception))
+        self.assertEqual(self.resolve("two@example.com"), self.destination)
+
+    def test_unknown_and_stale_alias_fail(self):
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            self.resolve("missing@example.com")
+        self.destination.rmdir()
+        with self.assertRaisesRegex(ValueError, "no longer exists"):
+            self.resolve("two@example.com")
+
+    def test_alias_cannot_silently_override_known_email(self):
+        self.aliases["one@example.com"] = self.aliases["two@example.com"]
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.resolve("one@example.com")
+        with self.assertRaisesRegex(ValueError, "conflicts with a known account"):
+            mv.save_alias(
+                "one@example.com",
+                "account-two",
+                "org-two",
+                self.data,
+                self.cli,
+                self.alias_file,
+                True,
+            )
+
+    def test_save_preserves_other_aliases_and_requires_explicit_replacement(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            mv.save_alias(
+                "personal", "account-one", "org-one", self.data, self.cli, self.alias_file, False
+            )
+            with self.assertRaisesRegex(ValueError, "already points elsewhere"):
+                mv.save_alias(
+                    "personal",
+                    "account-two",
+                    "org-two",
+                    self.data,
+                    self.cli,
+                    self.alias_file,
+                    False,
+                )
+            mv.save_alias(
+                "personal", "account-two", "org-two", self.data, self.cli, self.alias_file, True
+            )
+        entries = mv.read_aliases(self.alias_file)
+        self.assertEqual(entries["two@example.com"], self.aliases["two@example.com"])
+        self.assertEqual(entries["personal"], self.aliases["two@example.com"])
+
+    def test_alias_does_not_guess_a_confirmed_email_in_listing(self):
+        rows = mv.accounts(self.data, self.cli, self.aliases)
+        self.assertIsNone(rows[1]["email"])
+        self.assertEqual(rows[1]["aliases"], {"two@example.com": "org-two"})
+
+    def test_directory_and_alias_collision_requires_explicit_path(self):
+        local = self.root / "two@example.com"
+        local.mkdir()
+        original = Path.cwd()
+        try:
+            os.chdir(self.root)
+            with self.assertRaisesRegex(ValueError, "Ambiguous"):
+                self.resolve("two@example.com")
+            self.assertEqual(self.resolve("./two@example.com"), local)
+        finally:
+            os.chdir(original)
+
+    def test_alias_move_preview_does_not_move_sessions(self):
+        result = subprocess.run(
+            [
+                "python3",
+                str(Path(mv.__file__)),
+                "move",
+                "one@example.com",
+                "two@example.com",
+                "--data-dir",
+                str(self.data),
+                "--cli-config",
+                str(self.cli),
+                "--aliases",
+                str(self.alias_file),
+                "--projects",
+                str(self.root / "projects"),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn(str(self.source), result.stdout)
+        self.assertIn(str(self.destination), result.stdout)
+        self.assertIn("Preview only", result.stdout)
+        self.assertTrue((self.source / "local_one.json").exists())
+        self.assertEqual(list(self.destination.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()
