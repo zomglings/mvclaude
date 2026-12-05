@@ -1,0 +1,297 @@
+"""Move local Claude Desktop Code sessions between account folders."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+ARCHIVE = "archived-sessions.idx"
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def read_file(path: Path) -> bytes | None:
+    require(not path.is_symlink(), f"Refusing symlink: {path}")
+    return path.read_bytes() if path.exists() else None
+
+
+def file_hash(path: Path) -> str | None:
+    data = read_file(path)
+    return None if data is None else digest(data)
+
+
+def stopped() -> None:
+    processes = subprocess.check_output(["ps", "-axo", "comm="], text=True)
+    require(
+        not any(
+            "/Claude.app/Contents/MacOS/Claude" in line or "/Claude/claude-code/" in line
+            for line in processes.splitlines()
+        ),
+        "Quit Claude Desktop and its session processes first.",
+    )
+
+
+def scan(root: Path) -> dict[str, bytes]:
+    require(root.is_dir() and not root.is_symlink(), f"Expected a real folder: {root}")
+    paths = list(root.glob("local_*.json"))
+    if (root / ARCHIVE).exists():
+        paths.append(root / ARCHIVE)
+    waiting = root / "waiting-input"
+    require(not waiting.is_symlink(), f"Refusing symlink: {waiting}")
+    paths.extend(waiting.glob("*.json"))
+    result = {}
+    for path in sorted(paths):
+        data = read_file(path)
+        if data is None:
+            raise ValueError(f"File disappeared: {path}")
+        result[str(path.relative_to(root))] = data
+    return result
+
+
+def hashes(files: dict[str, bytes]) -> dict[str, str]:
+    return {name: digest(data) for name, data in files.items()}
+
+
+def records(files: dict[str, bytes]) -> dict[str, dict]:
+    result = {}
+    for name, data in files.items():
+        if not name.startswith("local_") or not name.endswith(".json"):
+            continue
+        record = json.loads(data)
+        require(record["sessionId"] == Path(name).stem, f"Session ID differs from filename: {name}")
+        result[name] = record
+    return result
+
+
+def archive(files: dict[str, bytes]) -> bytes:
+    ids = sorted(r["sessionId"] for r in records(files).values() if r.get("isArchived"))
+    return (json.dumps({"v": 1, "archived": ids}) + "\n").encode()
+
+
+@dataclass
+class Plan:
+    source: Path
+    destination: Path
+    before: dict[str, bytes]
+    after: dict[str, bytes]
+    conflicts: list[str]
+    count: int
+
+    def path(self, key: str) -> Path:
+        side, name = key.split("/", 1)
+        return (self.source if side == "source" else self.destination) / name
+
+
+def make_plan(source: Path, destination: Path, projects: Path, replace: list[str]) -> Plan:
+    require(
+        not source.is_symlink() and not destination.is_symlink(),
+        "Account folders must not be symlinks.",
+    )
+    source, destination = source.resolve(strict=True), destination.resolve(strict=True)
+    require(
+        source != destination
+        and source not in destination.parents
+        and destination not in source.parents,
+        "Source and destination must be separate folders.",
+    )
+    src, dst = scan(source), scan(destination)
+    src_records, dst_records = records(src), records(dst)
+    require(bool(src_records), "No source sessions found.")
+    conflicts = [Path(name).stem for name in src_records if name in dst and src[name] != dst[name]]
+    require(
+        set(replace) <= set(conflicts),
+        "A --replace-session ID is not a conflicting source session.",
+    )
+    transcript_ids = set()
+    for record in [*src_records.values(), *dst_records.values()]:
+        transcript_ids.update(record.get("priorCliSessionIds", []))
+        if record.get("cliSessionId"):
+            transcript_ids.add(record["cliSessionId"])
+    available = {p.stem for p in projects.glob("*/*.jsonl")}
+    require(
+        transcript_ids <= available,
+        f"Missing conversation files: {sorted(transcript_ids - available)}",
+    )
+    before = {
+        f"{side}/{name}": data
+        for side, files in [("source", src), ("destination", dst)]
+        for name, data in files.items()
+    }
+    new_src, new_dst = dict(src), dict(dst)
+    for name in src_records:
+        new_dst[name] = new_src.pop(name)
+        pending = f"waiting-input/{name}"
+        require(
+            pending not in dst or src.get(pending) == dst[pending],
+            f"Destination has different pending input: {name}. Resolve it in Claude first.",
+        )
+        if pending in new_src:
+            new_dst[pending] = new_src.pop(pending)
+    new_src[ARCHIVE] = archive(new_src)
+    new_dst[ARCHIVE] = archive(new_dst)
+    after = {
+        f"{side}/{name}": data
+        for side, files in [("source", new_src), ("destination", new_dst)]
+        for name, data in files.items()
+    }
+    return Plan(
+        source, destination, before, after, sorted(set(conflicts) - set(replace)), len(src_records)
+    )
+
+
+def atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(
+        subprocess.check_output(
+            ["mktemp", str(path.parent / ".mvclaude.XXXXXX")], text=True
+        ).strip()
+    )
+    try:
+        temporary.write_bytes(data)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def apply(plan: Plan, backup: Path) -> None:
+    stopped()
+    require(
+        not plan.conflicts,
+        f"Choose which source records should replace destination records: {plan.conflicts}",
+    )
+    backup = backup.expanduser().absolute()
+    require(not backup.exists(), f"Backup path already exists: {backup}")
+    resolved_backup = backup.resolve()
+    require(
+        all(
+            resolved_backup != root and root not in resolved_backup.parents
+            for root in [plan.source, plan.destination]
+        ),
+        "Keep the backup outside both account folders.",
+    )
+    current = {
+        f"{side}/{name}": data
+        for side, root in [("source", plan.source), ("destination", plan.destination)]
+        for name, data in scan(root).items()
+    }
+    require(current == plan.before, "Session files changed after the preview. Run again.")
+    backup.mkdir(mode=0o700, parents=True)
+    for version, files in [("before", plan.before), ("after", plan.after)]:
+        for name, data in files.items():
+            path = backup / version / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            require(file_hash(path) == digest(data), f"Backup check failed: {path}")
+    before_hashes, after_hashes = hashes(plan.before), hashes(plan.after)
+    manifest = {
+        "source": str(plan.source),
+        "destination": str(plan.destination),
+        "before": before_hashes,
+        "after": after_hashes,
+    }
+    (backup / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Backup: {backup}", flush=True)
+    stopped()
+    # Write destination records before removing any source record.
+    keys = sorted(
+        plan.before.keys() | plan.after.keys(), key=lambda key: (key.startswith("source/"), key)
+    )
+    for key in keys:
+        path = plan.path(key)
+        require(
+            file_hash(path) == before_hashes.get(key),
+            f"File changed: {path}; restore from {backup}",
+        )
+        if plan.before.get(key) == plan.after.get(key):
+            continue
+        if key in plan.after:
+            atomic_write(path, plan.after[key])
+        else:
+            path.unlink()
+    for key in keys:
+        require(file_hash(plan.path(key)) == after_hashes.get(key), f"Final check failed: {key}")
+    print(f"Moved {plan.count} sessions. Conversation files were not changed.")
+
+
+def restore(backup: Path) -> None:
+    stopped()
+    manifest = json.loads((backup / "manifest.json").read_text())
+    roots = {side: Path(manifest[side]) for side in ["source", "destination"]}
+    before, after = manifest["before"], manifest["after"]
+    keys = sorted(
+        before.keys() | after.keys(), key=lambda key: (key.startswith("destination/"), key)
+    )
+    paths = {}
+    for key in keys:
+        side, name = key.split("/", 1)
+        relative = Path(name)
+        require(
+            not relative.is_absolute() and ".." not in relative.parts, f"Invalid backup path: {key}"
+        )
+        path = roots[side] / relative
+        require(not any(p.is_symlink() for p in [path, *path.parents]), f"Refusing symlink: {path}")
+        paths[key] = path
+        require(
+            file_hash(path) in {before.get(key), after.get(key)},
+            f"File changed since the move: {path}. Restore manually to preserve later work.",
+        )
+        if key in before:
+            require(file_hash(backup / "before" / key) == before[key], f"Backup damaged: {key}")
+    for key in keys:
+        path = paths[key]
+        require(
+            file_hash(path) in {before.get(key), after.get(key)},
+            f"File changed during restore: {path}",
+        )
+        if key in before:
+            atomic_write(path, (backup / "before" / key).read_bytes())
+        elif path.exists():
+            path.unlink()
+    for key in keys:
+        require(file_hash(paths[key]) == before.get(key), f"Restore check failed: {key}")
+    print("Restored the session records. Conversation files were not changed.")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    move = commands.add_parser("move", help="Preview a move; add --apply to change files.")
+    move.add_argument("source", type=Path)
+    move.add_argument("destination", type=Path)
+    move.add_argument("--projects", type=Path, default=Path.home() / ".claude/projects")
+    move.add_argument("--replace-session", action="append", default=[], metavar="SESSION_ID")
+    move.add_argument("--apply", action="store_true")
+    move.add_argument("--backup", type=Path, help="New backup directory; required with --apply.")
+    undo = commands.add_parser("restore", help="Restore a completed or interrupted move.")
+    undo.add_argument("backup", type=Path)
+    args = parser.parse_args()
+    if args.command == "restore":
+        restore(args.backup.expanduser().resolve(strict=True))
+        return
+    plan = make_plan(
+        args.source.expanduser(),
+        args.destination.expanduser(),
+        args.projects.expanduser(),
+        args.replace_session,
+    )
+    print(f"Source: {plan.source}\nDestination: {plan.destination}\nSessions to move: {plan.count}")
+    print(f"Unresolved conflicts: {', '.join(plan.conflicts) or 'none'}")
+    if args.apply:
+        require(args.backup is not None, "--apply requires --backup.")
+        apply(plan, args.backup)
+    else:
+        print("Preview only. No files changed.")
+
+
+if __name__ == "__main__":
+    main()
