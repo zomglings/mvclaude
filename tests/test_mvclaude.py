@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import unittest
@@ -273,6 +274,61 @@ class AccountListingTests(unittest.TestCase):
         )
         self.assertNotIn("DO-NOT-PRINT", result.stdout)
         self.assertEqual(json.loads(result.stdout), mv.accounts(self.desktop, self.cli))
+
+
+class SkillTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(subprocess.check_output(["mktemp", "-d"], text=True).strip()).resolve()
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def test_custom_install_matches_bundled_text(self):
+        target = self.root / "custom"
+        self.assertEqual(mv.install_skill(None, target, False), target)
+        self.assertEqual((target / "SKILL.md").read_text(), mv.skill_text())
+
+    def test_existing_skill_requires_force_and_preserves_other_files(self):
+        target = self.root / "custom"
+        target.mkdir()
+        (target / "SKILL.md").write_text("User instructions")
+        (target / "notes.txt").write_text("User notes")
+        with self.assertRaisesRegex(ValueError, "exists"):
+            mv.install_skill(None, target, False)
+        self.assertEqual((target / "SKILL.md").read_text(), "User instructions")
+        mv.install_skill(None, target, True)
+        self.assertEqual((target / "SKILL.md").read_text(), mv.skill_text())
+        self.assertEqual((target / "notes.txt").read_text(), "User notes")
+
+    def test_global_modes_use_configured_roots(self):
+        for mode, variable in [("codex", "CODEX_HOME"), ("claude", "CLAUDE_CONFIG_DIR")]:
+            root = self.root / mode
+            with patch.dict(os.environ, {variable: str(root)}):
+                self.assertEqual(mv.install_skill(mode, None, False), root / "skills/mvclaude")
+
+    def test_project_mode_uses_current_directory(self):
+        with patch.object(Path, "cwd", return_value=self.root):
+            target = mv.install_skill("codex-project", None, False)
+        self.assertEqual(target, self.root / ".codex/skills/mvclaude")
+
+    def test_symlink_cannot_be_overwritten_with_force(self):
+        original = self.root / "original"
+        original.mkdir()
+        (original / "SKILL.md").write_text("Keep")
+        link = self.root / "link"
+        link.symlink_to(original)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            mv.install_skill(None, link, True)
+        self.assertEqual((original / "SKILL.md").read_text(), "Keep")
+
+    def test_cli_prints_skill_outside_repository(self):
+        result = subprocess.run(
+            ["python3", str(Path(mv.__file__)), "skill"],
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(result.stdout, mv.skill_text())
+        self.assertEqual(list(self.root.iterdir()), [])
 
 
 if __name__ == "__main__":
