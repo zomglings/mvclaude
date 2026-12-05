@@ -4,8 +4,57 @@ Move local Claude Desktop Code sessions between two accounts on the same Mac.
 Preview the move, choose how to handle conflicting records, then apply it with a
 backup. A restore command reverses completed or interrupted moves.
 
-Requires Python 3.11 or newer. The script uses only Python's standard library and
-the macOS `ps` and `mktemp` commands. No installation is required.
+Requires Python 3.11 or newer and macOS. Runtime code uses only Python's standard
+library and the `ps` and `mktemp` commands.
+
+## Install
+
+With [uv](https://docs.astral.sh/uv/), install from a local checkout:
+
+```sh
+uv tool install /path/to/mvclaude
+mvclaude --help
+```
+
+Or install from GitHub:
+
+```sh
+uv tool install git+https://github.com/zomglings/mvclaude.git
+```
+
+This installs `mvclaude` on your user's command path, available from any folder.
+It does not require administrator access. If uv reports that its executable
+folder is missing from `PATH`, run `uv tool update-shell` and open a new shell.
+
+After pulling an update to a local checkout, reinstall its current version:
+
+```sh
+uv tool install --force /path/to/mvclaude
+```
+
+For a GitHub installation, use `uv tool upgrade mvclaude`. To remove the command,
+run `uv tool uninstall mvclaude`. Installation does not move sessions.
+You can also run `python3 mvclaude.py` directly from the checkout.
+
+## Agent skill
+
+Like `clacks skill`, the default command prints the bundled instructions:
+
+```sh
+mvclaude skill
+mvclaude skill --mode codex
+mvclaude skill --mode claude
+```
+
+`codex` installs to `$CODEX_HOME/skills/mvclaude` (default `~/.codex/skills/mvclaude`).
+`claude` uses `$CLAUDE_CONFIG_DIR/skills/mvclaude` (default `~/.claude/skills/mvclaude`).
+The `codex-project` and `claude-project` modes install below the current folder.
+Use `--outdir /path/to/skill` to choose an exact skill directory.
+
+An existing skill directory is refused unless `--force` is supplied. `--force`
+replaces only `SKILL.md`, preserving other files. After upgrading the command,
+rerun the desired skill install with `--force` to update the instructions.
+Restart the agent or start a new chat if it has already loaded its skill list.
 
 ## What moves
 
@@ -35,10 +84,11 @@ File behavior is covered by tests using temporary folders.
 ## Commands
 
 ```text
-python3 mvclaude.py accounts [--json] [--data-dir DIR] [--cli-config FILE]
-python3 mvclaude.py move SOURCE DESTINATION [--projects DIR]
+mvclaude accounts [--json] [--data-dir DIR] [--cli-config FILE]
+mvclaude move SOURCE DESTINATION [--projects DIR]
                    [--replace-session ID ...] [--apply --backup DIR]
-python3 mvclaude.py restore BACKUP
+mvclaude restore BACKUP
+mvclaude skill [--mode MODE | --outdir DIR] [--force]
 ```
 
 `accounts` lists saved accounts and local Desktop session folders. `move` previews
@@ -48,8 +98,8 @@ Use `--help` after any command for its options.
 ## List accounts and choose folders
 
 ```sh
-python3 mvclaude.py accounts
-python3 mvclaude.py accounts --json
+mvclaude accounts
+mvclaude accounts --json
 ```
 
 The list includes account IDs, organization IDs, folder paths, session counts,
@@ -66,7 +116,7 @@ No credentials are printed, and listing does not change files.
 For a different Desktop data folder or CLI configuration file:
 
 ```sh
-python3 mvclaude.py accounts --data-dir /path/to/Claude \
+mvclaude accounts --data-dir /path/to/Claude \
   --cli-config /path/to/.claude.json
 ```
 
@@ -87,7 +137,7 @@ destination_sessions="$sessions/DESTINATION_ACCOUNT_ID/DESTINATION_ORGANIZATION_
 From this repository:
 
 ```sh
-python3 mvclaude.py move "$source_sessions" "$destination_sessions"
+mvclaude move "$source_sessions" "$destination_sessions"
 ```
 
 This prints the exact folders, session count, and conflicting session IDs without
@@ -117,14 +167,14 @@ mkdir -p "$backup_parent"
 backup_run="$(mktemp -d "$backup_parent/move.XXXXXX")"
 backup="$backup_run/snapshot"
 
-python3 mvclaude.py move "$source_sessions" "$destination_sessions" \
+mvclaude move "$source_sessions" "$destination_sessions" \
   --apply --backup "$backup"
 ```
 
 Add the reviewed `--replace-session` options if the preview reports conflicts:
 
 ```sh
-python3 mvclaude.py move "$source_sessions" "$destination_sessions" \
+mvclaude move "$source_sessions" "$destination_sessions" \
   --replace-session local_SESSION_ID \
   --apply --backup "$backup"
 ```
@@ -142,7 +192,7 @@ that the sessions and conversation history load. Archived sessions stay archived
 To undo a completed or interrupted move, quit Claude and run:
 
 ```sh
-python3 mvclaude.py restore "$backup"
+mvclaude restore "$backup"
 ```
 
 Restore verifies the backup and refuses to overwrite session records changed
@@ -170,9 +220,11 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy mvclaude.py tests
 uv run python -m unittest discover -s tests -v
+uv build
 ```
 
-The tests cover account listing without exposing credentials, preview, moves, archived sessions, conflicting and identical
+The tests cover skill output and installation, account listing without exposing
+credentials, preview, moves, archived sessions, conflicting and identical
 records, pending input, changed files, missing conversations, symlinks, running
 Claude processes, interrupted moves, and restoration. They do not use live
 Claude data.

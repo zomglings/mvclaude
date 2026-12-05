@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass
+from importlib import resources
 from pathlib import Path
 
 ARCHIVE = "archived-sessions.idx"
@@ -318,9 +319,42 @@ def print_accounts(rows: list[dict]) -> None:
             print(f"  Folder: {org['path']}")
 
 
+def skill_text() -> str:
+    return resources.files("mvclaude_skill").joinpath("SKILL.md").read_text(encoding="utf-8")
+
+
+def install_skill(mode: str | None, outdir: Path | None, force: bool) -> Path:
+    if outdir is not None:
+        target = outdir.expanduser().absolute()
+    else:
+        roots = {
+            "codex": Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")),
+            "claude": Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude")),
+            "codex-project": Path.cwd() / ".codex",
+            "claude-project": Path.cwd() / ".claude",
+        }
+        require(mode in roots, f"Unknown skill installation mode: {mode}")
+        target = roots[str(mode)].expanduser().absolute() / "skills/mvclaude"
+    require(not target.is_symlink(), f"Refusing symlink: {target}")
+    require(
+        not target.exists() or force,
+        f"Skill directory exists: {target}; use --force to replace SKILL.md.",
+    )
+    require(not (target / "SKILL.md").is_symlink(), f"Refusing symlink: {target / 'SKILL.md'}")
+    atomic_write(target / "SKILL.md", skill_text().encode("utf-8"))
+    return target
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    skill = commands.add_parser("skill", help="Print or install the bundled agent skill.")
+    target = skill.add_mutually_exclusive_group()
+    target.add_argument(
+        "-m", "--mode", choices=["codex", "claude", "codex-project", "claude-project"]
+    )
+    target.add_argument("-o", "--outdir", type=Path, help="Write SKILL.md into this directory.")
+    skill.add_argument("-f", "--force", action="store_true", help="Replace an existing SKILL.md.")
     listing = commands.add_parser(
         "accounts", help="List saved accounts and Desktop session folders."
     )
@@ -339,6 +373,13 @@ def main() -> None:
     undo = commands.add_parser("restore", help="Restore a completed or interrupted move.")
     undo.add_argument("backup", type=Path)
     args = parser.parse_args()
+    if args.command == "skill":
+        if args.mode is not None or args.outdir is not None:
+            print(f"Installed skill: {install_skill(args.mode, args.outdir, args.force)}")
+        else:
+            require(not args.force, "--force requires --mode or --outdir.")
+            print(skill_text(), end="")
+        return
     if args.command == "accounts":
         rows = accounts(args.data_dir.expanduser().resolve(), args.cli_config.expanduser())
         if args.json:
