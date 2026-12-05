@@ -78,15 +78,17 @@ folders. Moving a local record does not transfer any account-specific cloud
 resources referenced by that record.
 
 This uses Claude's local file format, not an official account-transfer API.
-Loading and saving through Claude has not yet been verified for this script.
-File behavior is covered by tests using temporary folders.
+A local transfer has been verified by reopening Desktop and loading moved
+conversation history. File behavior is also tested with temporary folders;
+compatibility with future Claude versions is not guaranteed.
 
 ## Commands
 
 ```text
 mvclaude accounts [--json] [--data-dir DIR] [--cli-config FILE]
-mvclaude move SOURCE DESTINATION [--projects DIR]
+mvclaude move FROM TO [--projects DIR]
                    [--replace-session ID ...] [--apply --backup DIR]
+mvclaude alias NAME ACCOUNT_ID ORGANIZATION_ID [--replace]
 mvclaude restore BACKUP
 mvclaude skill [--mode MODE | --outdir DIR] [--force]
 ```
@@ -120,9 +122,52 @@ mvclaude accounts --data-dir /path/to/Claude \
   --cli-config /path/to/.claude.json
 ```
 
-Use the printed innermost organization folders as the source and destination.
-Confirm ownership in Claude when the email is unknown. Both folders must already
-exist. Listing does not automatically resolve email addresses in move commands.
+## Move by email or alias
+
+```sh
+mvclaude move personal@example.com work@example.com
+```
+
+`FROM` and `TO` accept emails, saved aliases, account IDs, or exact folder paths.
+Email matching is case-insensitive. The CLI's saved email resolves to its saved
+account and organization. Other names require a mapping created after confirming
+account ownership:
+
+```sh
+mvclaude accounts
+mvclaude alias work@example.com ACCOUNT_ID ORGANIZATION_ID
+mvclaude alias work ACCOUNT_ID ORGANIZATION_ID
+mvclaude move personal@example.com work
+```
+
+An alias names one organization folder, not every organization belonging to an
+account. Aliases are stored in `$XDG_CONFIG_HOME/mvclaude/accounts.json`, normally
+`~/.config/mvclaude/accounts.json`. They contain names and IDs, not credentials.
+`accounts` displays them separately from emails read from Claude's configuration.
+Changing an existing mapping requires `alias --replace`. This changes only the
+mapping; it does not move sessions.
+
+Unknown or stale names fail. If a name conflicts with another known identity,
+or an account ID has multiple organization folders, the command stops and lists
+the matching paths. Use a saved alias for the intended organization or an exact
+folder path. Use `./folder` to distinguish a relative path from an alias with the
+same name. Folder arguments containing `/` are always treated as paths.
+
+`accounts`, `alias`, and `move` accept `--data-dir DIR`, `--cli-config FILE`, and
+`--aliases FILE` for custom locations. `move --help` lists all options.
+
+The preview prints the resolved source and destination paths before any changes.
+Applying by email uses the same backup and conflict rules as applying by path:
+
+```sh
+mvclaude move personal@example.com work@example.com \
+  --apply --backup /path/to/new-backup
+```
+
+## Explicit folder selection
+
+Use the printed innermost organization folders when you want to specify the
+paths directly. Both folders must already exist.
 
 Set these variables using your actual IDs:
 

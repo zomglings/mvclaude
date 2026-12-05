@@ -14,19 +14,31 @@ from the installed version. Run `mvclaude <command> --help` for options.
 mvclaude accounts --json
 ```
 
-Use the printed organization folder paths for moves. Emails come only from the
-CLI's saved account configuration; an unknown email must be identified from
-other evidence, such as the account shown in Desktop. Do not infer ownership
-from folder order. The saved CLI account and last-used Desktop account may differ
+Moves accept emails, aliases, account IDs, or explicit organization folder paths.
+An email from the CLI's saved configuration resolves to that account and
+organization. For an unknown email, verify ownership from other evidence, such
+as the account shown in Desktop, then save a mapping:
+
+```sh
+mvclaude alias work@example.com ACCOUNT_ID ORGANIZATION_ID
+```
+
+Aliases name one organization, not every organization in an account. They are
+stored in `~/.config/mvclaude/accounts.json` unless `XDG_CONFIG_HOME` or
+`--aliases` selects another location. Listings distinguish saved aliases from
+emails provided by Claude. Do not infer ownership from folder order or replace
+an existing alias merely to suppress a conflicting identity. The saved CLI account and last-used Desktop account may differ
 and do not prove a current authenticated session.
 
 ## Move sessions
 
 ```sh
-mvclaude move "$source_sessions" "$destination_sessions"
+mvclaude move personal@example.com work@example.com
 ```
 
-This previews the move without changing files. Check the exact source,
+This previews the move without changing files. Exact folder paths remain
+supported. If an account ID matches multiple organizations, use a verified
+alias or the intended folder path. Check the resolved source,
 destination, session count, and conflicts before applying it. For a custom CLI
 configuration directory, pass `--projects /path/to/config/projects`.
 

@@ -263,7 +263,7 @@ def restore(backup: Path) -> None:
     print("Restored the session records. Conversation files were not changed.")
 
 
-def accounts(data_dir: Path, cli_config: Path) -> list[dict]:
+def accounts(data_dir: Path, cli_config: Path, aliases: dict | None = None) -> list[dict]:
     config_path = data_dir / "config.json"
     desktop = json.loads(config_path.read_text()) if config_path.exists() else {}
     cli = json.loads(cli_config.read_text()) if cli_config.exists() else {}
@@ -299,6 +299,11 @@ def accounts(data_dir: Path, cli_config: Path) -> list[dict]:
                 "cli_saved_account": account_id == cli_id,
                 "desktop_last_used": account_id == desktop_id,
                 "organizations": organizations,
+                "aliases": {
+                    name: entry["organization_id"]
+                    for name, entry in (aliases or {}).items()
+                    if entry["account_id"] == account_id
+                },
             }
         )
     return result
@@ -312,11 +317,119 @@ def print_accounts(rows: list[dict]) -> None:
         print(
             f"  CLI saved account: {row['cli_saved_account']}; Desktop last used: {row['desktop_last_used']}"
         )
+        if row["aliases"]:
+            print(f"  Saved aliases: {', '.join(row['aliases'])}")
         for org in row["organizations"]:
             print(
                 f"  Organization: {org['organization_id']}; sessions: {org['sessions']}; archived: {org['archived']}"
             )
             print(f"  Folder: {org['path']}")
+
+
+def read_aliases(path: Path) -> dict:
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def named_paths(reference: str, data_dir: Path, cli_config: Path, aliases: dict) -> set[Path]:
+    store = data_dir / "claude-code-sessions"
+    matches = set()
+    name = reference.casefold()
+    if name in aliases:
+        entry = aliases[name]
+        for key in ["account_id", "organization_id"]:
+            require(
+                Path(entry[key]).name == entry[key] and entry[key] not in [".", ".."],
+                f"Invalid alias {name}: {key}",
+            )
+        matches.add(store / entry["account_id"] / entry["organization_id"])
+    cli = json.loads(cli_config.read_text()) if cli_config.exists() else {}
+    identity = cli.get("oauthAccount", {})
+    email = identity.get("emailAddress")
+    if email and email.casefold() == name:
+        matches.add(store / identity["accountUuid"] / identity["organizationUuid"])
+    if "/" not in reference and (store / reference).is_dir():
+        matches.update(path for path in (store / reference).iterdir() if path.is_dir())
+    return matches
+
+
+def resolve_account(reference: str, data_dir: Path, cli_config: Path, aliases: dict) -> Path:
+    path = Path(reference).expanduser()
+    if "/" in reference or reference in [".", ".."] or reference.startswith("~"):
+        require(path.is_dir(), f"Session folder does not exist: {path}")
+        return path.resolve()
+    matches = named_paths(reference, data_dir, cli_config, aliases)
+    if path.is_dir():
+        matches.add(path.resolve())
+    matches = {match.resolve() for match in matches}
+    require(
+        bool(matches),
+        f"Unknown account or alias: {reference}. Run 'mvclaude accounts', then 'mvclaude alias NAME ACCOUNT_ID ORGANIZATION_ID', or use a folder path.",
+    )
+    require(
+        len(matches) == 1,
+        f"Ambiguous account or alias: {reference}. Use an exact folder path:\n"
+        + "\n".join(str(p) for p in sorted(matches)),
+    )
+    selected = next(iter(matches))
+    require(
+        selected.is_dir(),
+        f"Saved account folder no longer exists: {selected}. Update the alias or use a folder path.",
+    )
+    return selected
+
+
+def save_alias(
+    name: str,
+    account_id: str,
+    organization_id: str,
+    data_dir: Path,
+    cli_config: Path,
+    path: Path,
+    replace: bool,
+) -> None:
+    require(
+        bool(name)
+        and "/" not in name
+        and not name.startswith(("~", "-"))
+        and name not in [".", ".."],
+        "Use a nonempty email or short name without path separators.",
+    )
+    for value in [account_id, organization_id]:
+        require(
+            Path(value).name == value and value not in [".", ".."],
+            "Use account and organization IDs, not paths.",
+        )
+    folder = data_dir / "claude-code-sessions" / account_id / organization_id
+    require(folder.is_dir(), f"Session folder does not exist: {folder}")
+    name = name.casefold()
+    aliases = read_aliases(path)
+    target = {"account_id": account_id, "organization_id": organization_id}
+    known = named_paths(name, data_dir, cli_config, {})
+    require(
+        not known or {p.resolve() for p in known} == {folder.resolve()},
+        f"Alias {name} conflicts with a known account. Choose a different name or use a folder path.",
+    )
+    require(
+        name not in aliases or aliases[name] == target or replace,
+        f"Alias {name} already points elsewhere; use --replace to change it.",
+    )
+    aliases[name] = target
+    require(not path.is_symlink(), f"Refusing symlink: {path}")
+    atomic_write(path, (json.dumps(aliases, indent=2) + "\n").encode())
+    print(f"Saved {name}: {folder.resolve()}")
+
+
+def account_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--data-dir", type=Path, default=Path.home() / "Library/Application Support/Claude"
+    )
+    parser.add_argument("--cli-config", type=Path, default=Path.home() / ".claude.json")
+    parser.add_argument(
+        "--aliases",
+        type=Path,
+        default=Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        / "mvclaude/accounts.json",
+    )
 
 
 def skill_text() -> str:
@@ -358,18 +471,22 @@ def main() -> None:
     listing = commands.add_parser(
         "accounts", help="List saved accounts and Desktop session folders."
     )
-    listing.add_argument(
-        "--data-dir", type=Path, default=Path.home() / "Library/Application Support/Claude"
-    )
-    listing.add_argument("--cli-config", type=Path, default=Path.home() / ".claude.json")
+    account_options(listing)
     listing.add_argument("--json", action="store_true", help="Print structured account data.")
     move = commands.add_parser("move", help="Preview a move; add --apply to change files.")
-    move.add_argument("source", type=Path)
-    move.add_argument("destination", type=Path)
+    move.add_argument("source", help="Email, saved alias, account ID, or session folder.")
+    move.add_argument("destination", help="Email, saved alias, account ID, or session folder.")
+    account_options(move)
     move.add_argument("--projects", type=Path, default=Path.home() / ".claude/projects")
     move.add_argument("--replace-session", action="append", default=[], metavar="SESSION_ID")
     move.add_argument("--apply", action="store_true")
     move.add_argument("--backup", type=Path, help="New backup directory; required with --apply.")
+    alias = commands.add_parser("alias", help="Save a name for an account and organization.")
+    alias.add_argument("name")
+    alias.add_argument("account_id")
+    alias.add_argument("organization_id")
+    alias.add_argument("--replace", action="store_true", help="Replace an existing alias mapping.")
+    account_options(alias)
     undo = commands.add_parser("restore", help="Restore a completed or interrupted move.")
     undo.add_argument("backup", type=Path)
     args = parser.parse_args()
@@ -381,18 +498,40 @@ def main() -> None:
             print(skill_text(), end="")
         return
     if args.command == "accounts":
-        rows = accounts(args.data_dir.expanduser().resolve(), args.cli_config.expanduser())
+        rows = accounts(
+            args.data_dir.expanduser().resolve(),
+            args.cli_config.expanduser(),
+            read_aliases(args.aliases.expanduser()),
+        )
         if args.json:
             print(json.dumps(rows, indent=2))
         else:
             print_accounts(rows)
         return
+    if args.command == "alias":
+        save_alias(
+            args.name,
+            args.account_id,
+            args.organization_id,
+            args.data_dir.expanduser(),
+            args.cli_config.expanduser(),
+            args.aliases.expanduser(),
+            args.replace,
+        )
+        return
     if args.command == "restore":
         restore(args.backup.expanduser().resolve(strict=True))
         return
+    aliases = read_aliases(args.aliases.expanduser())
+    source = resolve_account(
+        args.source, args.data_dir.expanduser(), args.cli_config.expanduser(), aliases
+    )
+    destination = resolve_account(
+        args.destination, args.data_dir.expanduser(), args.cli_config.expanduser(), aliases
+    )
     plan = make_plan(
-        args.source.expanduser(),
-        args.destination.expanduser(),
+        source,
+        destination,
         args.projects.expanduser(),
         args.replace_session,
     )
