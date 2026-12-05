@@ -262,9 +262,73 @@ def restore(backup: Path) -> None:
     print("Restored the session records. Conversation files were not changed.")
 
 
+def accounts(data_dir: Path, cli_config: Path) -> list[dict]:
+    config_path = data_dir / "config.json"
+    desktop = json.loads(config_path.read_text()) if config_path.exists() else {}
+    cli = json.loads(cli_config.read_text()) if cli_config.exists() else {}
+    identity = cli.get("oauthAccount", {})
+    cli_id = identity.get("accountUuid")
+    desktop_id = desktop.get("lastKnownAccountUuid")
+    store = data_dir / "claude-code-sessions"
+    account_dirs = (
+        sorted(path for path in store.iterdir() if path.is_dir()) if store.exists() else []
+    )
+    ids = {path.name for path in account_dirs} | {value for value in [cli_id, desktop_id] if value}
+    result = []
+    for account_id in sorted(ids):
+        organizations = []
+        folder = store / account_id
+        if folder.is_dir():
+            for org in sorted(path for path in folder.iterdir() if path.is_dir()):
+                sessions = records(scan(org))
+                organizations.append(
+                    {
+                        "organization_id": org.name,
+                        "path": str(org),
+                        "sessions": len(sessions),
+                        "archived": sum(
+                            bool(record.get("isArchived")) for record in sessions.values()
+                        ),
+                    }
+                )
+        result.append(
+            {
+                "account_id": account_id,
+                "email": identity.get("emailAddress") if account_id == cli_id else None,
+                "cli_saved_account": account_id == cli_id,
+                "desktop_last_used": account_id == desktop_id,
+                "organizations": organizations,
+            }
+        )
+    return result
+
+
+def print_accounts(rows: list[dict]) -> None:
+    if not rows:
+        print("No saved accounts or Desktop session folders found.")
+    for row in rows:
+        print(f"{row['email'] or 'Email unknown'} — {row['account_id']}")
+        print(
+            f"  CLI saved account: {row['cli_saved_account']}; Desktop last used: {row['desktop_last_used']}"
+        )
+        for org in row["organizations"]:
+            print(
+                f"  Organization: {org['organization_id']}; sessions: {org['sessions']}; archived: {org['archived']}"
+            )
+            print(f"  Folder: {org['path']}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    listing = commands.add_parser(
+        "accounts", help="List saved accounts and Desktop session folders."
+    )
+    listing.add_argument(
+        "--data-dir", type=Path, default=Path.home() / "Library/Application Support/Claude"
+    )
+    listing.add_argument("--cli-config", type=Path, default=Path.home() / ".claude.json")
+    listing.add_argument("--json", action="store_true", help="Print structured account data.")
     move = commands.add_parser("move", help="Preview a move; add --apply to change files.")
     move.add_argument("source", type=Path)
     move.add_argument("destination", type=Path)
@@ -275,6 +339,13 @@ def main() -> None:
     undo = commands.add_parser("restore", help="Restore a completed or interrupted move.")
     undo.add_argument("backup", type=Path)
     args = parser.parse_args()
+    if args.command == "accounts":
+        rows = accounts(args.data_dir.expanduser().resolve(), args.cli_config.expanduser())
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            print_accounts(rows)
+        return
     if args.command == "restore":
         restore(args.backup.expanduser().resolve(strict=True))
         return
